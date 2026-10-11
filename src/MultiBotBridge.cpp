@@ -1321,9 +1321,16 @@ std::string BuildTalentLinkPointSummary(std::string const& link)
     return out.str();
 }
 
-std::string GetPremadeSpecConfigString(std::string const& key)
+// A playerbots.conf option, by its name after the prefix ("PremadeSpecLink.1.0.80").
+// mod-playerbots #2854 renamed every option from AiPlayerbot.* to Playerbots.*;
+// the new name is tried first and the old one kept as a fallback, so a live
+// config not yet migrated still answers. Quietly: most spec slots are unset.
+std::string GetPlayerbotsConfigString(std::string const& name)
 {
-    return Trim(sConfigMgr->GetOption<std::string>(key, ""));
+    std::string value = Trim(sConfigMgr->GetOption<std::string>("Playerbots." + name, "", false));
+    if (value.empty())
+        value = Trim(sConfigMgr->GetOption<std::string>("AiPlayerbot." + name, "", false));
+    return value;
 }
 
 std::string GetPremadeSpecLink(uint8 classId, uint32 specIndex, uint32 botLevel)
@@ -1345,9 +1352,9 @@ std::string GetPremadeSpecLink(uint8 classId, uint32 specIndex, uint32 botLevel)
         seen.insert(level);
 
         std::ostringstream key;
-        key << "AiPlayerbot.PremadeSpecLink." << static_cast<uint32>(classId) << '.' << specIndex << '.' << level;
+        key << "PremadeSpecLink." << static_cast<uint32>(classId) << '.' << specIndex << '.' << level;
 
-        std::string const link = GetPremadeSpecConfigString(key.str());
+        std::string const link = GetPlayerbotsConfigString(key.str());
         if (!link.empty())
             return link;
     }
@@ -1455,7 +1462,7 @@ bool BuildLevelAdjustedTalentSpecTabs(
 
     int startLevel = static_cast<int>(bot->GetLevel());
     while (startLevel > 1 && startLevel < 80 &&
-           sPlayerbotAIConfig.parsedSpecLinkOrder[classId][specIndex][startLevel].empty())
+           sPlayerbotAIConfig.ParsedSpecLinkOrder[classId][specIndex][startLevel].empty())
     {
         --startLevel;
     }
@@ -1464,7 +1471,7 @@ bool BuildLevelAdjustedTalentSpecTabs(
     for (int level = startLevel; level <= 80 && freePoints; ++level)
     {
         std::vector<std::vector<uint32>> const& order =
-            sPlayerbotAIConfig.parsedSpecLinkOrder[classId][specIndex][level];
+            sPlayerbotAIConfig.ParsedSpecLinkOrder[classId][specIndex][level];
         if (order.empty())
             continue;
 
@@ -1549,9 +1556,9 @@ std::vector<TalentSpecEntryData> BuildTalentSpecEntries(Player* bot)
     for (uint32 specIndex = 0; specIndex <= 30; ++specIndex)
     {
         std::ostringstream nameKey;
-        nameKey << "AiPlayerbot.PremadeSpecName." << static_cast<uint32>(classId) << '.' << specIndex;
+        nameKey << "PremadeSpecName." << static_cast<uint32>(classId) << '.' << specIndex;
 
-        std::string const specName = GetPremadeSpecConfigString(nameKey.str());
+        std::string const specName = GetPlayerbotsConfigString(nameKey.str());
         if (specName.empty())
             continue;
 
@@ -10321,15 +10328,15 @@ void RunSelfActionCommand(
         {
             if (!argument.empty())
                 reason = "BAD_ARGUMENT";
-            else if (!sPlayerbotAIConfig.autoGearCommand)
+            else if (!sPlayerbotAIConfig.AutoGearCommand)
                 reason = "DISABLED";
-            else if (!sPlayerbotAIConfig.autoGearCommandAltBots &&
+            else if (!sPlayerbotAIConfig.AutoGearCommandAltBots &&
                      !sPlayerbotAIConfig.IsInRandomAccountList(requester->GetSession()->GetAccountId()))
                 reason = "ALT_BOT_REFUSED";
             else
             {
-                uint32 const quality = static_cast<uint32>(sPlayerbotAIConfig.autoGearQualityLimit);
-                uint32 const ilvl = static_cast<uint32>(sPlayerbotAIConfig.autoGearScoreLimit);
+                uint32 const quality = static_cast<uint32>(sPlayerbotAIConfig.AutoGearQualityLimit);
+                uint32 const ilvl = static_cast<uint32>(sPlayerbotAIConfig.AutoGearScoreLimit);
                 PlayerbotFactory::AutoGear(requester, quality, ilvl, true);
                 ok = true;
                 reason = "APPLIED";
@@ -10339,7 +10346,7 @@ void RunSelfActionCommand(
         {
             if (!argument.empty())
                 reason = "BAD_ARGUMENT";
-            else if (!sPlayerbotAIConfig.maintenanceCommand)
+            else if (!sPlayerbotAIConfig.MaintenanceCommand)
                 reason = "DISABLED";
             else
             {
@@ -10365,49 +10372,49 @@ void RunSelfActionCommand(
                     factory.InitMounts();
                     factory.InitGlyphs(false);
                     factory.InitKeyring();
-                    if (requester->GetLevel() >= sPlayerbotAIConfig.minEnchantingBotLevel)
+                    if (requester->GetLevel() >= sPlayerbotAIConfig.MinEnchantingBotLevel)
                         factory.ApplyEnchantAndGemsNew();
                 }
                 else
                 {
-                    if (sPlayerbotAIConfig.altMaintenanceAttunementQs)
+                    if (sPlayerbotAIConfig.AltMaintenanceAttunementQs)
                         factory.InitAttunementQuests();
-                    if (sPlayerbotAIConfig.altMaintenanceBags)
+                    if (sPlayerbotAIConfig.AltMaintenanceBags)
                         factory.InitBags(false);
-                    if (sPlayerbotAIConfig.altMaintenanceAmmo)
+                    if (sPlayerbotAIConfig.AltMaintenanceAmmo)
                         factory.InitAmmo();
-                    if (sPlayerbotAIConfig.altMaintenanceFood)
+                    if (sPlayerbotAIConfig.AltMaintenanceFood)
                         factory.InitFood();
-                    if (sPlayerbotAIConfig.altMaintenanceReagents)
+                    if (sPlayerbotAIConfig.AltMaintenanceReagents)
                         factory.InitReagents();
-                    if (sPlayerbotAIConfig.altMaintenanceConsumables)
+                    if (sPlayerbotAIConfig.AltMaintenanceConsumables)
                         factory.InitConsumables();
-                    if (sPlayerbotAIConfig.altMaintenancePotions)
+                    if (sPlayerbotAIConfig.AltMaintenancePotions)
                         factory.InitPotions();
-                    if (sPlayerbotAIConfig.altMaintenanceTalentTree)
+                    if (sPlayerbotAIConfig.AltMaintenanceTalentTree)
                         factory.InitTalentsTree(true);
-                    if (sPlayerbotAIConfig.altMaintenancePet)
+                    if (sPlayerbotAIConfig.AltMaintenancePet)
                         factory.InitPet();
-                    if (sPlayerbotAIConfig.altMaintenancePetTalents)
+                    if (sPlayerbotAIConfig.AltMaintenancePetTalents)
                         factory.InitPetTalents();
-                    if (sPlayerbotAIConfig.altMaintenanceSkills)
+                    if (sPlayerbotAIConfig.AltMaintenanceSkills)
                         factory.InitSkills();
-                    if (sPlayerbotAIConfig.altMaintenanceClassSpells)
+                    if (sPlayerbotAIConfig.AltMaintenanceClassSpells)
                         factory.InitClassSpells();
-                    if (sPlayerbotAIConfig.altMaintenanceAvailableSpells)
+                    if (sPlayerbotAIConfig.AltMaintenanceAvailableSpells)
                         factory.InitAvailableSpells();
-                    if (sPlayerbotAIConfig.altMaintenanceReputation)
+                    if (sPlayerbotAIConfig.AltMaintenanceReputation)
                         factory.InitReputation();
-                    if (sPlayerbotAIConfig.altMaintenanceSpecialSpells)
+                    if (sPlayerbotAIConfig.AltMaintenanceSpecialSpells)
                         factory.InitSpecialSpells();
-                    if (sPlayerbotAIConfig.altMaintenanceMounts)
+                    if (sPlayerbotAIConfig.AltMaintenanceMounts)
                         factory.InitMounts();
-                    if (sPlayerbotAIConfig.altMaintenanceGlyphs)
+                    if (sPlayerbotAIConfig.AltMaintenanceGlyphs)
                         factory.InitGlyphs(false);
-                    if (sPlayerbotAIConfig.altMaintenanceKeyring)
+                    if (sPlayerbotAIConfig.AltMaintenanceKeyring)
                         factory.InitKeyring();
-                    if (sPlayerbotAIConfig.altMaintenanceGemsEnchants &&
-                        requester->GetLevel() >= sPlayerbotAIConfig.minEnchantingBotLevel)
+                    if (sPlayerbotAIConfig.AltMaintenanceGemsEnchants &&
+                        requester->GetLevel() >= sPlayerbotAIConfig.MinEnchantingBotLevel)
                         factory.ApplyEnchantAndGemsNew();
                 }
 
@@ -10511,7 +10518,7 @@ bool IsAllowedFormationName(std::string const& formation)
         "circle",
         "chaos",
         // Local addition: mod-playerbots' FormationValue::Load accepts "far" as a
-        // ninth formation (follows at AiPlayerbot.FarDistance, 20y by default,
+        // ninth formation (follows at Playerbots.FarDistance, 20y by default,
         // instead of the 1.5y the other follow formations use). Upstream's list
         // omits it, so without this the Far button would be rejected server-side.
         "far",
@@ -11598,14 +11605,14 @@ bool IsBotLifecycleControlRelationAllowed(
 
     uint32 const masterAccountId = requester->GetSession()->GetAccountId();
     bool const sameAccount =
-        sPlayerbotAIConfig.allowAccountBots
+        sPlayerbotAIConfig.AllowAccountBots
         && target.AccountId == masterAccountId;
 
     Guild* const guild = requester->GetGuildId()
         ? sGuildMgr->GetGuildById(requester->GetGuildId())
         : nullptr;
     bool const sameGuild =
-        sPlayerbotAIConfig.allowGuildBots
+        sPlayerbotAIConfig.AllowGuildBots
         && guild
         && guild->GetMember(targetGuid);
 
@@ -11613,7 +11620,7 @@ bool IsBotLifecycleControlRelationAllowed(
         sRandomPlayerbotMgr.IsAddclassBot(targetGuid.GetCounter());
 
     bool const linkedAccount =
-        sPlayerbotAIConfig.allowTrustedAccountBots
+        sPlayerbotAIConfig.AllowTrustedAccountBots
         && mgr->IsAccountLinked(target.AccountId, masterAccountId);
 
     // MB_BOT_LIFECYCLE_GROUP_AUTHORIZATION_B1_V1_BEGIN
@@ -11872,7 +11879,7 @@ void RunBotLifecycleConnect(
     std::size_t const pendingCount =
         CountBotLifecyclePendingConnects(requester);
     uint32 const maxBots =
-        uint32(PlayerbotAIConfig::instance().maxAddedBots);
+        uint32(PlayerbotAIConfig::Instance().MaxAddedBots);
     if (mgr->GetPlayerbotsCount() + pendingCount >= maxBots)
     {
         SendBotLifecycleResultPacket(
@@ -12561,10 +12568,10 @@ void RunSelfBotCommand(
         }
         else if (desiredActive && GET_PLAYERBOT_AI(requester) && !currentActive)
             reason = "AI_STATE_CONFLICT";
-        else if (desiredActive && sPlayerbotAIConfig.selfBotLevel == 0)
+        else if (desiredActive && sPlayerbotAIConfig.SelfBotLevel == 0)
             reason = "DISABLED";
         else if (desiredActive
-                 && sPlayerbotAIConfig.selfBotLevel == 1
+                 && sPlayerbotAIConfig.SelfBotLevel == 1
                  && !requester->CanBeGameMaster())
             reason = "FORBIDDEN";
         else
