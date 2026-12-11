@@ -47,6 +47,7 @@
 #include "ScriptMgr.h"
 #include "SharedDefines.h"
 #include "Spell.h"
+#include "SpellHistory.h"
 #include "SpellMgr.h"
 #include "Trainer.h"
 #include "Unit.h"
@@ -101,6 +102,15 @@
 
 namespace
 {
+// FORK-PATCH(spell-history-cooldowns): upstream calls Player::HasSpellCooldown, which the
+// Playerbot core removed when it took AzerothCore's SpellHistory (AC #28578); the
+// cooldowns now live in Unit::GetSpellHistory(). Every former call site goes through
+// here. Drop this once upstream ports to SpellHistory itself.
+bool BotHasSpellCooldown(Player const* bot, uint32 spellId)
+{
+    return bot->GetSpellHistory()->HasCooldown(spellId);
+}
+
 char const* const kAddonPrefix = "MBOT";
 char const* const kAddonEnvelope = "MBOT\t";
 char const* const kBridgeName = "mod-multibot-bridge";
@@ -2905,7 +2915,7 @@ std::string CastProfessionRecipeTarget(Player* bot, uint32 spellId, Item* target
     if (bot->GetCurrentSpell(CURRENT_CHANNELED_SPELL) != nullptr)
         return "CHANNELING";
 
-    if (bot->HasSpellCooldown(spellId))
+    if (BotHasSpellCooldown(bot, spellId))
         return "NOT_READY";
 
     if (!bot->IsStandState())
@@ -2997,7 +3007,7 @@ std::string CastProfessionRecipe(Player* bot, uint32 spellId)
     if (bot->GetCurrentSpell(CURRENT_CHANNELED_SPELL) != nullptr)
         return "CHANNELING";
 
-    if (bot->HasSpellCooldown(spellId))
+    if (BotHasSpellCooldown(bot, spellId))
         return "NOT_READY";
 
     if (!bot->IsStandState())
@@ -8878,7 +8888,7 @@ void RunInventoryItemUseCommand(
                                 {
                                     ObjectGuid const sourceGuid = sourceItem->GetGUID();
                                     uint32 const beforeCount = sourceItem->GetCount();
-                                    bool const hadCooldown = bot->HasSpellCooldown(spellId);
+                                    bool const hadCooldown = BotHasSpellCooldown(bot, spellId);
 
                                     uint32 const targetMask =
                                         (spellInfo->Targets & TARGET_FLAG_UNIT) ? TARGET_FLAG_UNIT : TARGET_FLAG_NONE;
@@ -8893,7 +8903,7 @@ void RunInventoryItemUseCommand(
 
                                     Item* const sourceAfter = bot->GetItemByGuid(sourceGuid);
                                     bool const consumed = !sourceAfter || sourceAfter->GetCount() < beforeCount;
-                                    bool const cooldownStarted = !hadCooldown && bot->HasSpellCooldown(spellId);
+                                    bool const cooldownStarted = !hadCooldown && BotHasSpellCooldown(bot, spellId);
                                     bool const castStarted = bot->IsNonMeleeSpellCast(false);
                                     used = consumed || cooldownStarted || castStarted;
                                     reason = used ? "OK" : "CAST_FAILED";
@@ -9568,7 +9578,7 @@ std::string ValidateEnchantTradeContext(Player* requester, Player* bot, uint32 s
         return "IN_FLIGHT";
     if (bot->GetCurrentSpell(CURRENT_CHANNELED_SPELL) != nullptr)
         return "CHANNELING";
-    if (bot->HasSpellCooldown(spellId))
+    if (BotHasSpellCooldown(bot, spellId))
         return "NOT_READY";
     if (!bot->IsStandState())
     {
@@ -15991,7 +16001,7 @@ bool ApplySpellbookCast(
         return false;
     }
 
-    if (bot->HasSpellCooldown(spellId))
+    if (BotHasSpellCooldown(bot, spellId))
     {
         reason = "NOT_READY";
         return false;
