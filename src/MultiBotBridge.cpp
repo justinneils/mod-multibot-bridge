@@ -33,6 +33,7 @@
 #include "RandomPlayerbotMgr.h"
 #include "ReputationMgr.h"
 #include "AttackAction.h"
+#include "Engine.h"
 #include "AiObjectContext.h"
 #include "AiFactory.h"
 #include "Event.h"
@@ -102,15 +103,6 @@
 
 namespace
 {
-// FORK-PATCH(spell-history-cooldowns): upstream calls Player::HasSpellCooldown, which the
-// Playerbot core removed when it took AzerothCore's SpellHistory (AC #28578); the
-// cooldowns now live in Unit::GetSpellHistory(). Every former call site goes through
-// here. Drop this once upstream ports to SpellHistory itself.
-bool BotHasSpellCooldown(Player const* bot, uint32 spellId)
-{
-    return bot->GetSpellHistory()->HasCooldown(spellId);
-}
-
 char const* const kAddonPrefix = "MBOT";
 char const* const kAddonEnvelope = "MBOT\t";
 char const* const kBridgeName = "mod-multibot-bridge";
@@ -287,15 +279,15 @@ char const* const kEquipObserveCapability = "EQUIP_OBSERVE_V1";
 char const* const kEquipEventsCapability = "EQUIP_EVENTS_V1";
 char const* const kInventoryExactCapability = "INVENTORY_EXACT_V1";
 char const* const kInventoryItemMoveCapability = "ITEM_MOVE_V1";
-char const* const kInventoryItemTradeCapability = "ITEM_TRADE_V1";
+char const* const kInventoryItemTradeCapability = "ITEM_TRADE_V2";
 char const* const kInventoryItemDepositExactCapability = "ITEM_DEPOSIT_EXACT_V1";
 char const* const kInventoryItemEquipCapability = "ITEM_EQUIP_V1";
 char const* const kInventoryItemUnequipCapability = "ITEM_UNEQUIP_V1";
 char const* const kInventoryItemDestroyCapability = "ITEM_DESTROY_V1";
 char const* const kInventoryItemUseCapability = "ITEM_USE_V1";
-char const* const kInventoryItemSellCapability = "ITEM_SELL_SINGLE_V1";
+char const* const kInventoryItemSellCapability = "ITEM_SELL_SINGLE_V2";
 char const* const kVendorBuybackCapability = "VENDOR_BUYBACK_V1";
-char const* const kInventoryBulkSellCapability = "INVENTORY_BULK_SELL_V1";
+char const* const kInventoryBulkSellCapability = "INVENTORY_BULK_SELL_V2";
 char const* const kInventoryOpenCapability = "INVENTORY_OPEN_V1";
 char const* const kLootRuleItemCapability = "LOOT_RULE_ITEM_V1";
 char const* const kQuestAbandonCapability = "QUEST_ABANDON_V1";
@@ -392,9 +384,9 @@ bool SendStateAddonPacket(Player* player, ChatMsg chatType, std::string const& o
 bool SendProtocolError(Player* player, ChatMsg chatType, std::string const& opcode, std::string const& requestType, std::string const& token, std::string const& reason);
 void SendOutfitPackets(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken);
 bool SendOutfitFramedPackets(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken);
-void SendInventoryExactSnapshot(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken);
+void SendInventoryExactSnapshot(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken, bool versionTwo);
 void RunInventoryItemMoveCommand(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken, uint8 srcBag, uint8 srcSlot, uint32 srcItemId, uint32 srcCount, uint8 dstBag, uint8 dstSlot, uint32 dstItemId, uint32 dstCount);
-void RunInventoryItemTradeCommand(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken, uint8 srcBag, uint8 srcSlot, uint32 srcItemId, uint32 srcCount);
+void RunInventoryItemTradeCommand(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken, uint8 srcBag, uint8 srcSlot, uint32 srcItemId, uint32 srcCount, std::string const& expectedGuid);
 void RunInventoryItemDepositExactCommand(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken, std::string const& actionValue, uint8 srcBag, uint8 srcSlot, uint32 srcItemId, uint32 srcCount);
 void RunLootRuleItemCommand(Player* requester, ChatMsg replyType, std::string const& scopeValue, std::string const& encodedTarget, std::string const& requestToken, std::string const& actionValue, uint32 itemId);
 void SendTrainerPackets(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken);
@@ -479,6 +471,7 @@ bool SendCapabilitiesPackets(Player* player, ChatMsg chatType)
         kEquipObserveCapability,
         kEquipEventsCapability,
         kInventoryExactCapability,
+        "INVENTORY_V2",
         kInventoryItemMoveCapability,
         kInventoryItemTradeCapability,
         kInventoryItemDepositExactCapability,
@@ -2447,13 +2440,35 @@ static bool CompareSpellbookEntries(SpellbookEntryData const& left, SpellbookEnt
     return left.spellId < right.spellId;
 }
 
+bool IsSpellbookChainIgnored(std::set<uint32> const& skipSpells, uint32 spellId)
+{
+    uint32 const chainId = sSpellMgr->GetFirstSpellInChain(spellId);
+    return std::any_of(skipSpells.begin(), skipSpells.end(), [chainId](uint32 skippedId)
+    {
+        return sSpellMgr->GetFirstSpellInChain(skippedId) == chainId;
+    });
+}
+
+void AllowSpellbookChain(std::set<uint32>& skipSpells, uint32 spellId)
+{
+    // An earlier snapshot may have exposed a lower rank of the same spell.
+    uint32 const chainId = sSpellMgr->GetFirstSpellInChain(spellId);
+    for (auto it = skipSpells.begin(); it != skipSpells.end();)
+    {
+        if (sSpellMgr->GetFirstSpellInChain(*it) == chainId)
+            it = skipSpells.erase(it);
+        else
+            ++it;
+    }
+}
+
 std::vector<SpellbookEntryData> BuildSpellbookEntries(Player* bot)
 {
     std::vector<SpellbookEntryData> entries;
     if (!bot)
         return entries;
 
-    std::set<std::string> seenNames;
+    std::map<uint32, std::size_t> indexByChain;
 
     for (PlayerSpellMap::const_iterator it = bot->GetSpellMap().begin(); it != bot->GetSpellMap().end(); ++it)
     {
@@ -2477,14 +2492,24 @@ std::vector<SpellbookEntryData> BuildSpellbookEntries(Player* bot)
         if (spellName.empty())
             continue;
 
-        if (!seenNames.insert(spellName).second)
-            continue;
+        // Unranked spells use their own ID. Only eligible learned ranks compete.
+        uint32 const chainId = sSpellMgr->GetFirstSpellInChain(it->first);
+        auto const slot = indexByChain.emplace(chainId, entries.size());
+        if (slot.second)
+            entries.emplace_back();
 
-        SpellbookEntryData entry;
+        SpellbookEntryData& entry = entries[slot.first->second];
+        if (!slot.second)
+        {
+            uint8 const rank = sSpellMgr->GetSpellRank(it->first);
+            uint8 const currentRank = sSpellMgr->GetSpellRank(entry.spellId);
+            if (rank < currentRank || (rank == currentRank && it->first >= entry.spellId))
+                continue;
+        }
+
         entry.spellId = it->first;
         entry.schoolMask = spellInfo->SchoolMask;
         entry.spellName = spellName;
-        entries.push_back(entry);
     }
 
     std::sort(entries.begin(), entries.end(), CompareSpellbookEntries);
@@ -2915,7 +2940,7 @@ std::string CastProfessionRecipeTarget(Player* bot, uint32 spellId, Item* target
     if (bot->GetCurrentSpell(CURRENT_CHANNELED_SPELL) != nullptr)
         return "CHANNELING";
 
-    if (BotHasSpellCooldown(bot, spellId))
+    if (bot->GetSpellHistory()->HasCooldown(spellId, 0, true))
         return "NOT_READY";
 
     if (!bot->IsStandState())
@@ -3007,7 +3032,7 @@ std::string CastProfessionRecipe(Player* bot, uint32 spellId)
     if (bot->GetCurrentSpell(CURRENT_CHANNELED_SPELL) != nullptr)
         return "CHANNELING";
 
-    if (BotHasSpellCooldown(bot, spellId))
+    if (bot->GetSpellHistory()->HasCooldown(spellId, 0, true))
         return "NOT_READY";
 
     if (!bot->IsStandState())
@@ -4434,6 +4459,13 @@ InventoryItemMovePositionState ReadInventoryItemMovePositionState(Player* bot, u
     return state;
 }
 
+bool IsInventoryGuidCounter(std::string const& guid)
+{
+    return !guid.empty() && guid.size() <= 20 && guid.front() != '0' &&
+        guid.find_first_not_of("0123456789") == std::string::npos &&
+        (guid.size() < 20 || guid <= "18446744073709551615");
+}
+
 bool InventoryItemMoveStateMatchesExpected(InventoryItemMovePositionState const& state, uint32 itemId, uint32 count)
 {
     if (itemId == 0 || count == 0)
@@ -4475,7 +4507,7 @@ void SendInventoryExactBagPacket(
     SendAddonPacket(requester, replyType, "INV_BAG", payload.str());
 }
 
-void SendInventoryExactSnapshot(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken)
+void SendInventoryExactSnapshot(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken, bool versionTwo)
 {
     std::string const trimmedBotName = Trim(botName);
     Player* const bot = FindAuthorizedLocalInventoryBot(requester, trimmedBotName);
@@ -4549,6 +4581,7 @@ void SendInventoryExactSnapshot(Player* requester, ChatMsg replyType, std::strin
         0);
 
     std::vector<Item*> const items = botAI->GetInventoryItems();
+    uint32 itemCount = 0;
     for (Item* const item : items)
     {
         if (!item)
@@ -4566,7 +4599,33 @@ void SendInventoryExactSnapshot(Player* requester, ChatMsg replyType, std::strin
                 << kFieldSeparator << proto->ItemId
                 << kFieldSeparator << item->GetCount()
                 << kFieldSeparator << (item->IsSoulBound() ? 1 : 0);
+        if (versionTwo)
+        {
+            // Keep the item counter as decimal text on the Lua side, never a double.
+            payload << kFieldSeparator << static_cast<uint64>(item->GetGUID().GetCounter())
+                    << kFieldSeparator << static_cast<uint32>(proto->Class)
+                    << kFieldSeparator << static_cast<uint32>(proto->Quality)
+                    << kFieldSeparator << (proto->Class == ITEM_CLASS_KEY ? 1 : 0);
+            if (!IsAddonPacketWithinBudget("INV_ITEM_LOC", payload.str()))
+                break; // The count mismatch below rejects this snapshot.
+        }
         SendAddonPacket(requester, replyType, "INV_ITEM_LOC", payload.str());
+        ++itemCount;
+    }
+
+    if (versionTwo)
+    {
+        // Bag records include the backpack, each equipped bag slot and the keyring.
+        if (itemCount != items.size())
+            SendAddonPacket(requester, replyType, "INV_EXACT_ERROR", prefixPayload + std::string(1, kFieldSeparator) + "INCOMPLETE");
+        else
+        {
+            std::ostringstream totals;
+            totals << prefixPayload << kFieldSeparator << bot->GetMoney()
+                   << kFieldSeparator << (2 + INVENTORY_SLOT_BAG_END - INVENTORY_SLOT_BAG_START)
+                   << kFieldSeparator << itemCount;
+            SendAddonPacket(requester, replyType, "INV_TOTALS", totals.str());
+        }
     }
 
     SendAddonPacket(requester, replyType, "INV_EXACT_END", bot->GetName() + std::string(1, kFieldSeparator) + requestToken);
@@ -4986,7 +5045,7 @@ void SendSpellbookSnapshot(Player* requester, ChatMsg replyType, std::string con
     std::vector<SpellbookEntryData> const entries = BuildSpellbookEntries(bot);
     for (SpellbookEntryData const& entry : entries)
     {
-        bool const ignored = skipSpells.find(entry.spellId) != skipSpells.end();
+        bool const ignored = IsSpellbookChainIgnored(skipSpells, entry.spellId);
         std::ostringstream payload;
         payload << bot->GetName()
             << kFieldSeparator << requestToken
@@ -6327,11 +6386,88 @@ void CollectBridgeSellGreyCandidate(PlayerbotAI* botAI, Item* item, std::vector<
         itemGuids.push_back(item->GetGUID());
 }
 
+// Sell one entire stack through the native handler. A disappearing stack alone
+// does not prove payment: the core puts it in buyback before ModifyMoney().
+bool SellVerifiedInventoryStack(Player* bot, PlayerbotAI* botAI, Creature* vendor, Item* item, std::string& reason)
+{
+    if (bot->GetTradeData())
+    {
+        reason = "TRADE_ACTIVE";
+        return false;
+    }
+
+    ItemTemplate const* proto = item->GetTemplate();
+    if (!proto || !proto->SellPrice || !item->GetCount())
+    {
+        reason = "FAILED";
+        return false;
+    }
+
+    uint32 const before = bot->GetMoney();
+    uint32 const count = item->GetCount();
+    uint64 const upperBalance = static_cast<uint64>(before) + static_cast<uint64>(proto->SellPrice) * count;
+    uint32 const trialCap = sWorld->getIntConfig(CONFIG_TRIAL_MONEY_CAP);
+    if (upperBalance >= MAX_MONEY_AMOUNT ||
+        (trialCap && bot->GetSession()->IsTrialAccount() && upperBalance > trialCap))
+    {
+        reason = "MONEY_LIMIT";
+        return false;
+    }
+
+    ObjectGuid const guid = item->GetGUID();
+    uint8 const bag = item->GetBagSlot();
+    uint8 const slot = item->GetSlot();
+    bool const fixedGold = botAI->HasCheat(BotCheatMask::gold);
+    WorldPacket packet(CMSG_SELL_ITEM);
+    packet << vendor->GetGUID() << guid << count;
+    WorldPackets::Item::SellItem sellPacket(std::move(packet));
+    sellPacket.Read();
+    bot->GetSession()->HandleSellItemOpcode(sellPacket);
+
+    // Never dereference the original item after the handler.
+    uint32 const after = bot->GetMoney();
+    Item* const remaining = bot->GetItemByPos(bag, slot);
+    if (remaining && remaining->GetGUID() == guid && remaining->GetCount() == count && after == before)
+    {
+        reason = "FAILED";
+        return false;
+    }
+
+    // Playerbots intentionally keeps a fixed balance in gold cheat mode.
+    if (fixedGold && after > before)
+        bot->SetMoney(before);
+
+    // Durability can reduce the actual price. Read it from this instance,
+    // not from a different stack with the same template.
+    for (uint32 index = BUYBACK_SLOT_START; index < BUYBACK_SLOT_END; ++index)
+    {
+        Item* const entry = bot->GetItemFromBuyBackSlot(index);
+        if (!entry || entry->GetGUID() != guid)
+            continue;
+
+        uint32 const price = bot->GetUInt32Value(PLAYER_FIELD_BUYBACK_PRICE_1 + index - BUYBACK_SLOT_START);
+        if (!remaining && entry->GetCount() == count && after > before && after - before == price)
+            return true;
+        break;
+    }
+
+    // Do not retry, refund or recreate an item after an uncertain mutation.
+    reason = "SALE_UNVERIFIED";
+    return false;
+}
+
 uint32 SellGreyBagItems(Player* bot, std::string& reason)
 {
     if (!bot || !bot->GetSession())
     {
         reason = "BAD_REQUEST";
+        return 0;
+    }
+
+    // Do not sell items or merge stacks while a trade offer is active.
+    if (bot->GetTradeData())
+    {
+        reason = "TRADE_ACTIVE";
         return 0;
     }
 
@@ -6380,26 +6516,15 @@ uint32 SellGreyBagItems(Player* bot, std::string& reason)
         if (!IsBridgeSellGreyCandidate(botAI, item))
             continue;
 
-        uint32 const itemId = item->GetEntry();
-        uint32 const before = bot->GetItemCount(itemId, false);
-        uint32 const moneyBefore = bot->GetMoney();
-
-        WorldPacket packet(CMSG_SELL_ITEM);
-        packet << vendor->GetGUID() << itemGuid << uint32(0);
-
-        WorldPackets::Item::SellItem sellPacket(std::move(packet));
-        sellPacket.Read();
-        bot->GetSession()->HandleSellItemOpcode(sellPacket);
-
-        // Match Playerbots SellAction semantics when the gold cheat is active,
-        // without calling SellAction/TellMaster and therefore without chat spam.
-        if (botAI->HasCheat(BotCheatMask::gold))
-            bot->SetMoney(moneyBefore);
-
-        uint32 const after = bot->GetItemCount(itemId, false);
-        if (before > after)
-            sold += before - after;
+        uint32 const count = item->GetCount();
+        if (!SellVerifiedInventoryStack(bot, botAI, vendor, item, reason))
+            return sold; // Keep the confirmed count and report the interruption.
+        sold += count;
     }
+
+    // Match native bulk-sale consolidation only after a confirmed sale outside trade.
+    if (sold && !bot->GetTradeData())
+        botAI->ConsolidateItems();
 
     if (!sold && reason.empty())
         reason = "FAILED";
@@ -6778,6 +6903,13 @@ uint32 SellVendorBagItems(Player* bot, std::string& reason)
         return 0;
     }
 
+    // Do not sell items or merge stacks while a trade offer is active.
+    if (bot->GetTradeData())
+    {
+        reason = "TRADE_ACTIVE";
+        return 0;
+    }
+
     Creature* const vendor = FindNearbyInteractiveVendor(bot);
     if (!vendor)
     {
@@ -6825,24 +6957,15 @@ uint32 SellVendorBagItems(Player* bot, std::string& reason)
         if (!IsBridgeSellVendorCandidate(bot, botAI, item, protectedCraftItemIds))
             continue;
 
-        uint32 const itemId = item->GetEntry();
-        uint32 const before = bot->GetItemCount(itemId, false);
-        uint32 const moneyBefore = bot->GetMoney();
-
-        WorldPacket packet(CMSG_SELL_ITEM);
-        packet << vendor->GetGUID() << itemGuid << uint32(0);
-
-        WorldPackets::Item::SellItem sellPacket(std::move(packet));
-        sellPacket.Read();
-        bot->GetSession()->HandleSellItemOpcode(sellPacket);
-
-        if (botAI->HasCheat(BotCheatMask::gold))
-            bot->SetMoney(moneyBefore);
-
-        uint32 const after = bot->GetItemCount(itemId, false);
-        if (before > after)
-            sold += before - after;
+        uint32 const count = item->GetCount();
+        if (!SellVerifiedInventoryStack(bot, botAI, vendor, item, reason))
+            return sold; // Keep the confirmed count and report the interruption.
+        sold += count;
     }
+
+    // Match native bulk-sale consolidation only after a confirmed sale outside trade.
+    if (sold && !bot->GetTradeData())
+        botAI->ConsolidateItems();
 
     if (!sold && reason.empty())
         reason = "FAILED";
@@ -8374,7 +8497,8 @@ void RunInventoryItemTradeCommand(
     uint8 srcBag,
     uint8 srcSlot,
     uint32 srcItemId,
-    uint32 srcCount)
+    uint32 srcCount,
+    std::string const& expectedGuid)
 {
     std::string const trimmedBotName = Trim(botName);
     std::string const token = Trim(requestToken);
@@ -8412,7 +8536,8 @@ void RunInventoryItemTradeCommand(
             InventoryItemMovePositionState const sourceState =
                 ReadInventoryItemMovePositionState(bot, srcBag, srcSlot);
 
-            if (!InventoryItemMoveStateMatchesExpected(sourceState, srcItemId, srcCount))
+            if (!InventoryItemMoveStateMatchesExpected(sourceState, srcItemId, srcCount) ||
+                std::to_string(sourceState.guidCounter) != expectedGuid)
                 reason = "SOURCE_STALE";
             else
             {
@@ -8458,7 +8583,8 @@ void RunInventoryItemTradeCommand(
                             updatedBotTrade->GetTrader() == requester ?
                             updatedBotTrade->GetItem(TradeSlots(tradeSlot)) : nullptr;
 
-                        added = tradedItem && tradedItem->GetGUID() == sourceGuid;
+                        added = tradedItem && tradedItem->GetGUID() == sourceGuid &&
+                            tradedItem->GetCount() == srcCount;
                         reason = added ? "OK" : "TRADE_REJECTED";
                     }
                 }
@@ -8888,7 +9014,7 @@ void RunInventoryItemUseCommand(
                                 {
                                     ObjectGuid const sourceGuid = sourceItem->GetGUID();
                                     uint32 const beforeCount = sourceItem->GetCount();
-                                    bool const hadCooldown = BotHasSpellCooldown(bot, spellId);
+                                    bool const hadCooldown = bot->GetSpellHistory()->HasCooldown(spellId, 0, true);
 
                                     uint32 const targetMask =
                                         (spellInfo->Targets & TARGET_FLAG_UNIT) ? TARGET_FLAG_UNIT : TARGET_FLAG_NONE;
@@ -8903,7 +9029,7 @@ void RunInventoryItemUseCommand(
 
                                     Item* const sourceAfter = bot->GetItemByGuid(sourceGuid);
                                     bool const consumed = !sourceAfter || sourceAfter->GetCount() < beforeCount;
-                                    bool const cooldownStarted = !hadCooldown && BotHasSpellCooldown(bot, spellId);
+                                    bool const cooldownStarted = !hadCooldown && bot->GetSpellHistory()->HasCooldown(spellId, 0, true);
                                     bool const castStarted = bot->IsNonMeleeSpellCast(false);
                                     used = consumed || cooldownStarted || castStarted;
                                     reason = used ? "OK" : "CAST_FAILED";
@@ -8941,7 +9067,8 @@ void RunInventoryItemSellCommand(
     uint8 srcBag,
     uint8 srcSlot,
     uint32 srcItemId,
-    uint32 srcCount)
+    uint32 srcCount,
+    std::string const& expectedGuid)
 {
     std::string const trimmedBotName = Trim(botName);
     std::string const token = Trim(requestToken);
@@ -8971,6 +9098,8 @@ void RunInventoryItemSellCommand(
             reason = "BOT_NOT_IN_WORLD";
         else if (!bot->IsAlive())
             reason = "BOT_DEAD";
+        else if (bot->GetTradeData())
+            reason = "TRADE_ACTIVE";
         else if (!IsInventoryItemEquipSourcePositionAllowed(bot, srcBag, srcSlot))
             reason = "BAD_POSITION";
         else
@@ -8978,7 +9107,8 @@ void RunInventoryItemSellCommand(
             InventoryItemMovePositionState const sourceState =
                 ReadInventoryItemMovePositionState(bot, srcBag, srcSlot);
 
-            if (!InventoryItemMoveStateMatchesExpected(sourceState, srcItemId, srcCount))
+            if (!InventoryItemMoveStateMatchesExpected(sourceState, srcItemId, srcCount) ||
+                std::to_string(sourceState.guidCounter) != expectedGuid)
                 reason = "SOURCE_STALE";
             else
             {
@@ -9006,30 +9136,10 @@ void RunInventoryItemSellCommand(
                         Creature* const vendor = FindNearbyInteractiveVendor(bot);
                         if (!vendor)
                             reason = "VENDOR_NOT_FOUND";
-                        else
+                        else if (SellVerifiedInventoryStack(bot, botAI, vendor, sourceItem, reason))
                         {
-                            ObjectGuid const sourceGuid = sourceItem->GetGUID();
-                            uint32 const moneyBefore = bot->GetMoney();
-
-                            WorldPacket packet(CMSG_SELL_ITEM);
-                            packet << vendor->GetGUID() << sourceGuid << srcCount;
-
-                            WorldPackets::Item::SellItem sellPacket(std::move(packet));
-                            sellPacket.Read();
-                            bot->GetSession()->HandleSellItemOpcode(sellPacket);
-
-                            if (botAI->HasCheat(BotCheatMask::gold))
-                                bot->SetMoney(moneyBefore);
-
-                            Item* const sourceAfter = bot->GetItemByPos(srcBag, srcSlot);
-                            if (!sourceAfter)
-                                soldCount = srcCount;
-                            else if (sourceAfter->GetGUID() == sourceGuid &&
-                                     sourceAfter->GetEntry() == srcItemId &&
-                                     sourceAfter->GetCount() < srcCount)
-                                soldCount = srcCount - sourceAfter->GetCount();
-
-                            reason = soldCount > 0 ? "OK" : "FAILED";
+                            soldCount = srcCount;
+                            reason = "OK";
                         }
                     }
                 }
@@ -9266,6 +9376,153 @@ void RunVendorBuybackCommand(
 // MB_VENDOR_BUYBACK_V1_END
 
 
+// MB_OPEN_JUNK_RESIDUAL_V1_BEGIN
+void SendInventoryItemActionResult(Player* requester, ChatMsg replyType,
+    std::string const& botName, std::string const& token, std::string const& action,
+    uint32 itemId, std::string const& reason, uint32 moved)
+{
+    std::ostringstream payload;
+    payload << UrlEncodeField(botName)
+        << kFieldSeparator << token
+        << kFieldSeparator << action
+        << kFieldSeparator << itemId
+        << kFieldSeparator << (moved && reason == "OK" ? "OK" : "ERR")
+        << kFieldSeparator << UrlEncodeField(reason)
+        << kFieldSeparator << moved;
+    SendAddonPacket(requester, replyType, "INVENTORY_ITEM_ACTION", payload.str());
+}
+
+struct ResidualJunkOpen
+{
+    ObjectGuid botGuid;
+    ObjectGuid itemGuid;
+    uint32 itemId;
+    uint32 spellId;
+    uint32 stackBefore;
+    uint32 totalBefore;
+    uint32 mapId;
+    uint32 instanceId;
+};
+
+bool WasResidualJunkConsumed(Player* bot, ResidualJunkOpen const& pending)
+{
+    Item* const remaining = bot->GetItemByGuid(pending.itemGuid);
+    // Require both a change to the original stack and a net decrease, including bank.
+    return pending.stackBefore > 0 && pending.totalBefore > 0 &&
+        ((!remaining && pending.stackBefore == 1) ||
+            (remaining && remaining->GetEntry() == pending.itemId && remaining->GetCount() == pending.stackBefore - 1)) &&
+        bot->GetItemCount(pending.itemId, true) == pending.totalBefore - 1;
+}
+
+bool IsResidualJunkCastActive(Player* bot, ResidualJunkOpen const& pending)
+{
+    Spell* const spell = bot->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+    return spell && bot->IsNonMeleeSpellCast(false) &&
+        spell->GetSpellInfo()->Id == pending.spellId && spell->m_castItemGUID == pending.itemGuid;
+}
+
+void ScheduleResidualJunkOpenCheck(Player* requester, ChatMsg replyType,
+    std::string const& botName, std::string const& token, ResidualJunkOpen const& pending, uint32 attemptsLeft)
+{
+    // Only the requester is captured as a pointer, on its own event processor.
+    // Resolve the target again on every check; never retain an Item, Spell or bot pointer.
+    requester->m_Events.AddEventAtOffset([requester, replyType, botName, token, pending, attemptsLeft]()
+    {
+        if (!requester->GetSession())
+            return;
+
+        if (!requester->IsInWorld() || requester->IsBeingTeleported() ||
+            requester->GetMapId() != pending.mapId || requester->GetInstanceId() != pending.instanceId)
+        {
+            SendInventoryItemActionResult(requester, replyType, botName, token, "OPEN_ITEMS", pending.itemId, "OPEN_FAILED", 0);
+            return;
+        }
+
+        Player* const bot = FindAuthorizedLocalInventoryBot(requester, botName);
+        if (!bot || bot->GetGUID() != pending.botGuid)
+        {
+            SendInventoryItemActionResult(requester, replyType, botName, token, "OPEN_ITEMS", pending.itemId, "OPEN_FAILED", 0);
+            return;
+        }
+
+        if (IsResidualJunkCastActive(bot, pending))
+        {
+            if (attemptsLeft > 1)
+                ScheduleResidualJunkOpenCheck(requester, replyType, botName, token, pending, attemptsLeft - 1);
+            else
+                SendInventoryItemActionResult(requester, replyType, botName, token, "OPEN_ITEMS", pending.itemId, "OPEN_FAILED", 0);
+            return;
+        }
+
+        bool const consumed = WasResidualJunkConsumed(bot, pending);
+        SendInventoryItemActionResult(requester, replyType, botName, token, "OPEN_ITEMS", pending.itemId,
+            consumed ? "OK" : "OPEN_FAILED", consumed ? 1 : 0);
+    }, std::chrono::milliseconds(250));
+}
+
+// True means an ACK is deferred. Otherwise the caller sends its usual immediate ACK.
+bool TryOpenResidualJunk(Player* requester, Player* bot, PlayerbotAI* botAI, ChatMsg replyType,
+    std::string const& botName, std::string const& token, uint32& itemId, uint32& moved, std::string& reason)
+{
+    // Reuse the current Playerbots classifier (clams / loot-creating junk).
+    Item* const item = botAI->FindOpenJunkItem();
+    if (!item)
+    {
+        reason = "NO_OPENABLE_ITEM";
+        return false;
+    }
+
+    reason = "OPEN_FAILED";
+    ItemTemplate const* const proto = item->GetTemplate();
+    if (!proto || item->m_lootGenerated || proto->StartQuest || proto->HasFlag(ITEM_FLAG_HAS_LOOT) ||
+        bot->CanUseItem(item) != EQUIP_ERR_OK || !bot->IsAlive() || bot->isMoving() ||
+        bot->IsNonMeleeSpellCast(false) || !bot->SpellQueue.empty())
+        return false;
+
+    itemId = item->GetEntry();
+    uint32 const spellId = proto->Spells[0].SpellId;
+    SpellInfo const* const spellInfo = sSpellMgr->GetSpellInfo(spellId);
+    if (!spellInfo || proto->Spells[0].SpellTrigger != ITEM_SPELLTRIGGER_ON_USE ||
+        spellInfo->Effects[0].Effect != SPELL_EFFECT_CREATE_RANDOM_ITEM || spellInfo->IsChanneled() ||
+        spellInfo->CalcCastTime(bot) > 10000 ||
+        (spellInfo->Targets & (TARGET_FLAG_ITEM | TARGET_FLAG_GAMEOBJECT | TARGET_FLAG_TRADE_ITEM)) ||
+        bot->GetSpellHistory()->HasCooldown(spellId, itemId) ||
+        !bot->CanExecutePendingSpellCastRequest(spellInfo, itemId) ||
+        !botAI->CanCastSpell(spellId, bot, false, nullptr, item))
+        return false;
+
+    // Do not dispatch extra on-use spells from custom multi-spell items by this path.
+    for (uint8 i = 1; i < MAX_ITEM_PROTO_SPELLS; ++i)
+        if (proto->Spells[i].SpellId && proto->Spells[i].SpellTrigger == ITEM_SPELLTRIGGER_ON_USE)
+            return false;
+
+    ResidualJunkOpen const pending{bot->GetGUID(), item->GetGUID(), itemId, spellId,
+        item->GetCount(), bot->GetItemCount(itemId, true), requester->GetMapId(), requester->GetInstanceId()};
+    // Use the ordinary Core item-use handler with an explicit self target, not a chat action.
+    WorldPacket packet(CMSG_USE_ITEM);
+    packet << item->GetBagSlot() << item->GetSlot() << uint8(1) << spellId
+           << pending.itemGuid << uint32(0) << uint8(0);
+    packet << uint32(TARGET_FLAG_UNIT) << bot->GetPackGUID();
+    bot->GetSession()->HandleUseItemOpcode(packet);
+
+    // The handler may have destroyed the item. Never dereference it afterwards.
+    if (WasResidualJunkConsumed(bot, pending))
+    {
+        moved = 1;
+        reason = "OK";
+        return false;
+    }
+
+    if (IsResidualJunkCastActive(bot, pending))
+    {
+        ScheduleResidualJunkOpenCheck(requester, replyType, botName, token, pending, 48);
+        return true;
+    }
+
+    return false;
+}
+// MB_OPEN_JUNK_RESIDUAL_V1_END
+
 void RunInventoryItemActionCommand(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken, std::string const& actionValue, std::string const& itemIdValue, std::string const& countValue)
 {
     std::string const trimmedBotName = Trim(botName);
@@ -9408,7 +9665,8 @@ void RunInventoryItemActionCommand(Player* requester, ChatMsg replyType, std::st
 
                         if (!item)
                         {
-                            reason = "NO_OPENABLE_ITEM";
+                            if (TryOpenResidualJunk(requester, bot, botAI, replyType, effectiveBotName, token, itemId, moved, reason))
+                                return; // the requester-owned verification sends the final ACK
                         }
                         else
                         {
@@ -9442,22 +9700,12 @@ void RunInventoryItemActionCommand(Player* requester, ChatMsg replyType, std::st
             reason = "BAD_ACTION";
     }
 
-    bool const ok = moved > 0;
-    if (ok)
+    if (moved && ((action != "SELL_GREY" && action != "SELL_VENDOR") || reason.empty()))
         reason = "OK";
     else if (reason.empty())
         reason = "FAILED";
 
-    std::ostringstream payload;
-    payload << UrlEncodeField(effectiveBotName)
-        << kFieldSeparator << token
-        << kFieldSeparator << action
-        << kFieldSeparator << itemId
-        << kFieldSeparator << (ok ? "OK" : "ERR")
-        << kFieldSeparator << UrlEncodeField(reason)
-        << kFieldSeparator << moved;
-
-    SendAddonPacket(requester, replyType, "INVENTORY_ITEM_ACTION", payload.str());
+    SendInventoryItemActionResult(requester, replyType, effectiveBotName, token, action, itemId, reason, moved);
 }
 
 void SendEnchantTradePackets(Player* requester, ChatMsg replyType, std::string const& botName, std::string const& requestToken)
@@ -9578,7 +9826,7 @@ std::string ValidateEnchantTradeContext(Player* requester, Player* bot, uint32 s
         return "IN_FLIGHT";
     if (bot->GetCurrentSpell(CURRENT_CHANNELED_SPELL) != nullptr)
         return "CHANNELING";
-    if (BotHasSpellCooldown(bot, spellId))
+    if (bot->GetSpellHistory()->HasCooldown(spellId, 0, true))
         return "NOT_READY";
     if (!bot->IsStandState())
     {
@@ -10908,18 +11156,6 @@ bool CreateManagedHunterPet(
     pet->SetLevel(bot->GetLevel());
     pet->SetPower(POWER_HAPPINESS, pet->GetMaxPower(Powers(POWER_HAPPINESS)));
     pet->SetHealth(pet->GetMaxHealth());
-
-    for (PetSpellMap::const_iterator itr = pet->m_spells.begin(); itr != pet->m_spells.end(); ++itr)
-    {
-        if (itr->second.state == PETSPELL_REMOVED)
-            continue;
-
-        SpellInfo const* const spellInfo = sSpellMgr->GetSpellInfo(itr->first);
-        if (!spellInfo || spellInfo->IsPassive())
-            continue;
-
-        pet->ToggleAutocast(spellInfo, true);
-    }
 
     resultEntry = creature->Entry;
     resultName = creature->Name;
@@ -12913,10 +13149,99 @@ class BridgeAttackAction final : public AttackAction
 public:
     explicit BridgeAttackAction(PlayerbotAI* botAI) : AttackAction(botAI, "bridge attack") {}
 
+    Unit* GetTarget() override { return _requestedTarget; }
+
     bool AttackTarget(Unit* target)
     {
         return Attack(target);
     }
+
+    void SetRequestedTarget(Unit* target) { _requestedTarget = target; }
+
+private:
+    Unit* _requestedTarget = nullptr;
+};
+
+bool IsBridgeRaidDpsHoldMultiplier(std::string const& name)
+{
+    // Only consult audited native raid hold rules (Playerbots #3040 and #3111).
+    return name == "magtheridon hold dps" ||
+           name == "hydross the unstable hold dps" ||
+           name == "leotheras the blind hold dps" ||
+           name == "fathom-lord karathress start hold dps" ||
+           name == "fathom-lord karathress blessing hold dps" ||
+           name == "kael'thas sunstrider hold dps" ||
+           name == "kalecgos hold dps" ||
+           name == "felmyst wait for landing dps" ||
+           name == "eredar twins hold dps at start" ||
+           name == "eredar twins control threat" ||
+           name == "m'uru hold dps on entropius" ||
+           name == "m'uru hold dps on m'uru" ||
+           name == "kil'jaeden hold dps at start";
+}
+
+class ScopedBridgeRaidHoldTarget final
+{
+public:
+    ScopedBridgeRaidHoldTarget(Value<Unit*>* value, Unit* requestedTarget)
+        : _value(value), _previous(value ? value->Get() : nullptr)
+    {
+        // An unresolved current GUID also reads as null. Do not overwrite it.
+        if (_previous && requestedTarget && _previous != requestedTarget)
+        {
+            _value->Set(requestedTarget);
+            _changed = true;
+        }
+    }
+
+    ~ScopedBridgeRaidHoldTarget()
+    {
+        if (_changed)
+            _value->Set(_previous);
+    }
+
+    ScopedBridgeRaidHoldTarget(ScopedBridgeRaidHoldTarget const&) = delete;
+    ScopedBridgeRaidHoldTarget& operator=(ScopedBridgeRaidHoldTarget const&) = delete;
+
+private:
+    Value<Unit*>* _value;
+    Unit* _previous;
+    bool _changed = false;
+};
+
+bool IsBridgeAttackHeldByRaid(PlayerbotAI* botAI, AiObjectContext* context, BridgeAttackAction& attack)
+{
+    Engine const* const engine = botAI->GetCurrentEngine();
+    if (!engine)
+        return false;
+
+    for (Multiplier* const multiplier : engine->GetMultipliers())
+    {
+        if (!multiplier)
+            continue;
+
+        std::string const& name = multiplier->getName();
+        if (!IsBridgeRaidDpsHoldMultiplier(name))
+            continue;
+
+        // These rules also inspect the current target. Evaluate a switch with
+        // the intended target in both inputs, restoring the AI value on exit.
+        bool const checkSwitch =
+            name == "eredar twins control threat" || name == "kil'jaeden hold dps at start";
+        ScopedBridgeRaidHoldTarget targetView(
+            checkSwitch ? context->GetValue<Unit*>("current target") : nullptr, attack.GetTarget());
+        if (multiplier->GetValue(&attack) <= 0.0f)
+            return true;
+    }
+
+    return false;
+}
+
+enum class BridgeAttackOrderResult
+{
+    Applied,
+    Failed,
+    RaidDpsHold
 };
 
 bool IsAllowedAttackAudience(std::string const& audience)
@@ -12950,45 +13275,50 @@ bool BotMatchesAttackAudience(PlayerbotAI* botAI, Player* bot, std::string const
     return false;
 }
 
-bool ApplyNativeAttackOrder(Player* requester, Player* bot, ObjectGuid const& targetGuid)
+BridgeAttackOrderResult ApplyNativeAttackOrder(Player* requester, Player* bot, ObjectGuid const& targetGuid)
 {
     if (!requester || !bot || !requester->GetSession() || !bot->GetSession() ||
         !requester->IsInWorld() || !bot->IsInWorld() || !targetGuid)
     {
-        return false;
+        return BridgeAttackOrderResult::Failed;
     }
 
     PlayerbotAI* const botAI = GetBotAI(bot);
     if (!botAI || !botAI->GetSecurity() ||
         !botAI->GetSecurity()->CheckLevelFor(PLAYERBOT_SECURITY_ALLOW_ALL, true, requester))
     {
-        return false;
+        return BridgeAttackOrderResult::Failed;
     }
 
     AiObjectContext* const context = botAI->GetAiObjectContext();
     if (!context)
-        return false;
+        return BridgeAttackOrderResult::Failed;
 
     Unit* const target = botAI->GetUnit(targetGuid);
     if (!target || !target->IsInWorld())
-        return false;
+        return BridgeAttackOrderResult::Failed;
+
+    BridgeAttackAction attack(botAI);
+    attack.SetRequestedTarget(target);
+    if (IsBridgeAttackHeldByRaid(botAI, context, attack))
+        return BridgeAttackOrderResult::RaidDpsHold;
 
     GuidVector const previousPrioritized = context->GetValue<GuidVector>("prioritized targets")->Get();
     GuidVector const requestedPrioritized = {targetGuid};
     context->GetValue<GuidVector>("prioritized targets")->Set(requestedPrioritized);
 
-    BridgeAttackAction attack(botAI);
     if (!attack.AttackTarget(target))
     {
         context->GetValue<GuidVector>("prioritized targets")->Set(previousPrioritized);
-        return false;
+        return BridgeAttackOrderResult::Failed;
     }
 
     context->GetValue<ObjectGuid>("pull target")->Set(targetGuid);
 
-    return bot->GetTarget() == targetGuid &&
+    bool const applied = bot->GetTarget() == targetGuid &&
         context->GetValue<Unit*>("current target")->Get() == target &&
         botAI->GetState() == BOT_STATE_COMBAT;
+    return applied ? BridgeAttackOrderResult::Applied : BridgeAttackOrderResult::Failed;
 }
 
 void SendAttackOrderAck(
@@ -13061,6 +13391,7 @@ void RunAttackOrderCommand(
     uint32 matched = 0;
     uint32 succeeded = 0;
     uint32 failed = 0;
+    uint32 held = 0;
     bool botLimitExceeded = false;
 
     for (Player* const bot : GetBridgeVisibleBots(requester))
@@ -13079,10 +13410,15 @@ void RunAttackOrderCommand(
         }
 
         ++matched;
-        if (ApplyNativeAttackOrder(requester, bot, targetGuid))
+        BridgeAttackOrderResult const result = ApplyNativeAttackOrder(requester, bot, targetGuid);
+        if (result == BridgeAttackOrderResult::Applied)
             ++succeeded;
         else
+        {
             ++failed;
+            if (result == BridgeAttackOrderResult::RaidDpsHold)
+                ++held;
+        }
     }
 
     std::string reason = "OK";
@@ -13092,6 +13428,8 @@ void RunAttackOrderCommand(
         reason = "NO_BOTS";
     else if (failed > 0 && succeeded > 0)
         reason = "PARTIAL";
+    else if (held == matched)
+        reason = "RAID_DPS_HOLD";
     else if (failed > 0)
         reason = "FAILED";
 
@@ -15707,7 +16045,8 @@ void ApplyPreparedAutogear(Player* requester, ChatMsg replyType,
 bool HandleAutogearRequest(Player* requester, ChatMsg replyType,
     std::vector<std::string> const& fields)
 {
-    std::string const& type = fields[0];
+    // HandleBridgeOpcode matches the request type case-insensitively, so this has to as well.
+    std::string const type = ToUpper(Trim(fields[0]));
     std::string const token = GetSafeErrorToken(fields, 1);
     std::size_t const expected = type == "AUTOGEAR_INFO" ? 3 : (type == "AUTOGEAR_PLAN" ? 6 : 2);
     if (fields.size() != expected)
@@ -16001,7 +16340,7 @@ bool ApplySpellbookCast(
         return false;
     }
 
-    if (BotHasSpellCooldown(bot, spellId))
+    if (bot->GetSpellHistory()->HasCooldown(spellId, 0, true))
     {
         reason = "NOT_READY";
         return false;
@@ -16237,19 +16576,19 @@ void RunSpellbookIgnoreCommand(
                 context->GetValue<std::set<uint32>&>("skip spells list")->Get();
 
             bool const wantIgnored = action == "IGNORE";
-            bool const wasIgnored = skipSpells.find(spellId) != skipSpells.end();
+            bool const wasIgnored = IsSpellbookChainIgnored(skipSpells, spellId);
 
             if (wantIgnored != wasIgnored)
             {
                 if (wantIgnored)
                     skipSpells.insert(spellId);
                 else
-                    skipSpells.erase(spellId);
+                    AllowSpellbookChain(skipSpells, spellId);
 
                 PlayerbotRepository::instance().Save(botAI);
             }
 
-            ignored = skipSpells.find(spellId) != skipSpells.end();
+            ignored = IsSpellbookChainIgnored(skipSpells, spellId);
             ok = ignored == wantIgnored;
             reason = ok ? "OK" : "FAILED";
         }
@@ -16942,10 +17281,11 @@ bool ApplyNativeFormation(Player* bot, std::string const& formation)
     if (value->Save() == formation)
         return true;
 
-    if (!value->Load(formation))
+    if (!value->Load(formation) || value->Save() != formation)
         return false;
 
-    return value->Save() == formation;
+    PlayerbotRepository::instance().Save(botAI);
+    return true;
 }
 
 void RunFormationCommand(Player* requester, ChatMsg replyType, std::string const& scopeValue, std::string const& encodedTarget, std::string const& requestToken, std::string const& encodedFormation)
@@ -21379,7 +21719,7 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
             return true;
         }
 
-        if (requestType == "INVENTORY" || requestType == "INVENTORY_EXACT" || requestType == "BUYBACK" || requestType == "BANK" || requestType == "GBANK" ||
+        if (requestType == "INVENTORY" || requestType == "INVENTORY_EXACT" || requestType == "INVENTORY_V2" || requestType == "BUYBACK" || requestType == "BANK" || requestType == "GBANK" ||
             requestType == "SPELLBOOK" || requestType == "BOT_SKILLS" || requestType == "BOT_REPUTATIONS" ||
             requestType == "BOT_EMBLEMS" || requestType == "OUTFITS" || requestType == "OUTFITS_FRAMED" || requestType == "TRAINER")
         {
@@ -21395,7 +21735,7 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
 
             if (requestType == "INVENTORY")
                 SendInventorySnapshot(player, replyType, fields[1], fields[2]);
-            else if (requestType == "INVENTORY_EXACT")
+            else if (requestType == "INVENTORY_EXACT" || requestType == "INVENTORY_V2")
             {
                 if (!ConsumeInventoryExactRateLimit(player))
                 {
@@ -21409,7 +21749,7 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
                     SendAddonPacket(player, replyType, "INV_EXACT_END", prefixPayload);
                     return true;
                 }
-                SendInventoryExactSnapshot(player, replyType, fields[1], fields[2]);
+                SendInventoryExactSnapshot(player, replyType, fields[1], fields[2], requestType == "INVENTORY_V2");
             }
             else if (requestType == "BUYBACK")
                 SendVendorBuybackPackets(player, replyType, fields[1], fields[2]);
@@ -22306,7 +22646,7 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
     if (requestType == "ITEM_SELL")
     {
         std::string const token = GetSafeErrorToken(fields, 2);
-        if (fields.size() != 7)
+        if (fields.size() != 8)
             return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_FIELD_COUNT");
 
         if (!IsValidCanonicalRawField(fields[1], kMaxBotNameLength, false))
@@ -22314,6 +22654,10 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
 
         if (!IsValidRequestToken(fields[2]))
             return SendProtocolError(player, replyType, normalized, requestType, "", "BAD_TOKEN");
+
+        std::string const& guid = fields[7];
+        if (!IsInventoryGuidCounter(guid))
+            return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_NUMBER");
 
         uint32 srcBag = 0;
         uint32 srcSlot = 0;
@@ -22329,7 +22673,7 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
 
         RunInventoryItemSellCommand(
             player, replyType, fields[1], fields[2],
-            static_cast<uint8>(srcBag), static_cast<uint8>(srcSlot), srcItemId, srcCount);
+            static_cast<uint8>(srcBag), static_cast<uint8>(srcSlot), srcItemId, srcCount, guid);
         return true;
     }
 
@@ -22473,7 +22817,7 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
     if (requestType == "ITEM_TRADE")
     {
         std::string const token = GetSafeErrorToken(fields, 2);
-        if (fields.size() != 7)
+        if (fields.size() != 8)
             return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_FIELD_COUNT");
 
         if (!IsValidCanonicalRawField(fields[1], kMaxBotNameLength, false))
@@ -22481,6 +22825,10 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
 
         if (!IsValidRequestToken(fields[2]))
             return SendProtocolError(player, replyType, normalized, requestType, "", "BAD_TOKEN");
+
+        std::string const& guid = fields[7];
+        if (!IsInventoryGuidCounter(guid))
+            return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_NUMBER");
 
         uint32 srcBag = 0;
         uint32 srcSlot = 0;
@@ -22496,14 +22844,14 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
 
         RunInventoryItemTradeCommand(
             player, replyType, fields[1], fields[2],
-            static_cast<uint8>(srcBag), static_cast<uint8>(srcSlot), srcItemId, srcCount);
+            static_cast<uint8>(srcBag), static_cast<uint8>(srcSlot), srcItemId, srcCount, guid);
         return true;
     }
 
     if (requestType == "ITEM_ACTION")
     {
         std::string const token = GetSafeErrorToken(fields, 2);
-        if (fields.size() != 6)
+        if (fields.size() != 6 && fields.size() != 7)
             return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_FIELD_COUNT");
 
         if (!IsValidCanonicalRawField(fields[1], kMaxBotNameLength, false))
@@ -22518,7 +22866,15 @@ bool HandleBridgeOpcode(Player* player, ChatMsg replyType, std::string const& op
         uint32 itemId = 0;
         uint32 count = 0;
         std::string const itemAction = ToUpper(fields[3]);
-        if (itemAction == "SELL_GREY" || itemAction == "SELL_VENDOR" || itemAction == "OPEN_ITEMS")
+        // V2 callers can distinguish partial sales from a complete failure.
+        // Reject unversioned sales before the first inventory mutation.
+        bool const bulkSale = itemAction == "SELL_GREY" || itemAction == "SELL_VENDOR";
+        if (fields.size() != (bulkSale ? 7u : 6u))
+            return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_FIELD_COUNT");
+        if (bulkSale && fields[6] != "V2")
+            return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_ACTION");
+
+        if (bulkSale || itemAction == "OPEN_ITEMS")
         {
             if (fields[4] != "0" || fields[5] != "0")
                 return SendProtocolError(player, replyType, normalized, requestType, token, "BAD_NUMBER");
